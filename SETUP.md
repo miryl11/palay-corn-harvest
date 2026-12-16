@@ -16,8 +16,8 @@ If the second command already reports Python 3.13, you can skip the install comm
 ## 2. Open the project and create its environment
 
 ```cmd
-cd /d D:\palay_corn_harvest
-dir dashboard.py requirements.txt palay_corn_area_harvested.csv
+cd /d D:\corn_fertilizer_dashboard\palay_corn_harvest
+dir dashboard.py requirements.txt
 py -3.13 -m venv .venv
 ```
 
@@ -40,7 +40,7 @@ Open [localhost:8503](http://localhost:8503) if a browser tab does not open auto
 
 ## Data and troubleshooting
 
-Keep `palay_corn_area_harvested.csv` beside `dashboard.py`. The app reads this local file, so running the dashboard does not require internet access after the dependencies have been installed.
+The dashboard requires internet access to load its only data source, the Excel workbook from [miryl11/Palay](https://github.com/miryl11/Palay). It caches the workbook data for one hour.
 
 If Streamlit reports `No module named streamlit`, repeat Step 3 from the project folder. If the port is already in use, stop the earlier session or specify a different port with `--server.port`.
 
