@@ -54,8 +54,8 @@ except (OSError, ValueError, KeyError, ImportError, BadZipFile) as error:
     st.stop()
 
 st.caption(f"Harvested area by location in hectares · [Palay and corn workbook]({WORKBOOK_URL})")
-history, classification, regression = st.tabs(
-    ["Historical harvested area", "Classification models", "Regression models"]
+history, classification, regression, forecasting = st.tabs(
+    ["Historical harvested area", "Classification models", "Regression models", "Prediction & Forecasting"]
 )
 overview, distribution = history.columns(2)
 palay, corn = history.columns(2)
@@ -378,3 +378,155 @@ regression.dataframe(pd.DataFrame(results), hide_index=True)
 if reported_2026.nunique() < 2:
     regression.warning("The 2026 annual column has no variation in reported data. "
                        "The Ridge scores reflect the notebook’s zero-filled target and do not establish forecast accuracy.")
+
+
+def project(series, years, method):
+    if method == "5-year average":
+        return np.full(len(years), series.tail(5).mean())
+    recent = series.tail(10)
+    slope, intercept = np.polyfit(recent.index - recent.index[-1], recent.values, 1)
+    return np.maximum(0, intercept + slope * (years - recent.index[-1]))
+
+
+def forecast_crop(series, years):
+    # Recreate the requested forecast horizons using only data available at each cutoff.
+    horizons = years - series.index[-1]
+    errors = {"5-year average": [], "10-year trend": []}
+    for cutoff in series.index[9:]:
+        targets = cutoff + horizons
+        if not np.isin(targets, series.index).all():
+            continue
+        for method in errors:
+            estimates = project(series.loc[:cutoff], targets, method)
+            errors[method].append(np.abs(estimates - series.loc[targets].values))
+    if not errors["5-year average"]:
+        return None
+    scores = {name: np.mean(values[-10:]) for name, values in errors.items()}
+    best = min(scores, key=scores.get)
+    return project(series, years, best), best, scores
+
+
+def show_forecasts(panel, raw):
+    panel.subheader("National harvested area · 2027–2030")
+    panel.caption("Projections in hectares for the Philippines. Dashed lines show estimates beyond the last reported annual total.")
+    years = np.arange(2027, 2031)
+    national = raw.loc[raw["Geolocation"].str.strip().eq("PHILIPPINES")].set_index("Ecosystem/Croptype")
+    table = pd.DataFrame({"Year": years.astype(str)})
+    checks = []
+    for crop, color, column in zip(["Palay", "Corn"], ["#13785D", "#B36312"], panel.columns(2)):
+        if (national.index == crop).sum() != 1:
+            column.warning(f"Expected one national total for {crop}.")
+            continue
+        series = national.loc[crop, [f"{y} Annual" for y in range(1987, 2027)]].astype(float)
+        series.index = np.arange(1987, 2027)
+        series = series[series > 0]
+        result = forecast_crop(series, years) if len(series) >= 10 else None
+        if result is None:
+            column.warning(f"Insufficient annual data to evaluate forecasts for {crop}.")
+            continue
+        estimates, method, scores = result
+        table[f"{crop} (ha)"] = estimates.round().astype(int)
+        checks.append({"Crop": crop, "Selected method": method,
+                       **{f"{key} MAE (ha)": round(value) for key, value in scores.items()}})
+        last = series.index[-1]
+        column.metric(f"{crop} · 2030 forecast", f"{estimates[-1]:,.0f} ha",
+                      f"{estimates[-1] / series.iloc[-1] - 1:+.1%} vs {last}")
+        column.caption(f"{method} based on national totals through {last}")
+        fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
+        recent = series.tail(15)
+        ax.plot(recent.index, recent / 1e6, "o-", color=color, label="Reported", ms=4)
+        ax.plot([last, *years], np.r_[recent.iloc[-1], estimates] / 1e6,
+                "o--", color=color, markerfacecolor="white", label="Forecast")
+        ax.axvspan(last, 2030, color=color, alpha=0.07)
+        ax.set_ylabel("Million hectares")
+        ax.set_xticks([*recent.index[:-1:4], last, 2027, 2030])
+        ax.grid(axis="y", alpha=0.25)
+        ax.legend(ncol=2, frameon=False)
+        render(column)
+    if checks:
+        panel.subheader("Annual forecasts")
+        panel.dataframe(table.style.format({col: "{:,.0f}" for col in table.columns[1:]}), hide_index=True)
+        panel.subheader("Historical forecast errors")
+        panel.caption("Each crop uses the method with the lower mean absolute error (MAE). "
+                      "Tests use up to ten past cutoff years and the same lead times as the forecasts. "
+                      "Only positive reported annual totals are used. Future weather and policy changes are not modeled.")
+        panel.dataframe(pd.DataFrame(checks), hide_index=True)
+
+
+def show_local_forecasts(panel, raw):
+    panel.subheader("Harvested area by location")
+    panel.caption("Choose a region or province directly. The workbook covers only part of the Philippines. "
+                  "Regional totals come from the source, since some provinces are missing.")
+    left, middle, right = panel.columns([1, 2, 1])
+    level = left.radio("Geographic level", ["Region", "Province"], horizontal=True)
+    names = raw["Geolocation"].str.strip()
+    # The workbook uses two leading dots for regions and four for provinces.
+    pattern = r"^\.\.[^.]" if level == "Region" else r"^\.{4}[^.]"
+    rows = raw.loc[names.str.match(pattern, na=False)]
+    places = sorted(rows["Geolocation"].unique())
+    if not places:
+        panel.info("No locations available for this level.")
+        return
+    place = middle.selectbox(level, places, format_func=lambda name: name.lstrip(". "))
+    local = rows.loc[rows["Geolocation"] == place].set_index("Ecosystem/Croptype")
+    crops = ["Palay", "Corn", "Irrigated Palay", "Rainfed Palay", "White Corn", "Yellow Corn"]
+    crop = right.selectbox("Crop", [name for name in crops if name in local.index])
+    if crop is None or (local.index == crop).sum() != 1:
+        panel.warning("A unique crop record is required for forecasting.")
+        return
+    series = local.loc[crop, annual].astype(float)
+    series.index = [int(col.split()[0]) for col in annual]
+    series = series.dropna()
+    if len(series) < 5 or series.index[-1] < 2025:
+        panel.info("This selection needs at least five annual observations and recent data through 2025.")
+        return
+
+    years = np.arange(series.index[-1] + 1, 2031)
+    # Use only observations preceding each test year, including for method selection.
+    def predict(history, targets):
+        result = forecast_crop(history, targets)
+        if result is None:
+            return project(history, targets, "5-year average"), "5-year average"
+        return result[:2]
+
+    future, method = predict(series, years)
+    actual = series.iloc[5:].tail(10)
+    past = pd.Series([predict(series.loc[:year - 1], np.array([year]))[0][0]
+                      for year in actual.index], index=actual.index)
+    first, second, third = panel.columns(3)
+    first.metric(f"{series.index[-1]} actual", f"{series.iloc[-1]:,.1f} ha")
+    second.metric(f"{years[0]} forecast", f"{future[0]:,.1f} ha")
+    error = (actual - past).abs().mean()
+    third.metric("Historical mean absolute error", f"{error:,.1f} ha" if len(past) else "Unavailable")
+    panel.caption(f"Forecast method · {method}. Historical predictions use only earlier observations. "
+                  "The model compares a recent average and a linear trend on past forecasts, "
+                  "using the last five observations’ average when history is limited. Missing years are skipped.")
+    chart, outlook = panel.columns([2, 1])
+    chart.markdown(f"**Actual vs. predicted · {place.lstrip('. ')} · {crop}**")
+    fig, ax = plt.subplots(figsize=(9, 4), layout="constrained")
+    recent = series.tail(max(1, len(actual)))
+    ax.plot(recent.index, recent, "o-", color="#13785D", label="Actual")
+    if len(past):
+        ax.plot(past.index, past, "s--", color="#B36312", label="Historical prediction")
+    ax.axvspan(years[0] - 0.5, years[-1] + 0.4, color="#3164AA", alpha=0.08)
+    ax.plot(years, future, "o--", color="#3164AA", label="Forecast")
+    ax.set_xticks([*recent.index, *years])
+    ax.tick_params(axis="x", labelrotation=45)
+    ax.set_ylabel("Hectares")
+    ax.yaxis.set_major_formatter("{x:,.0f}")
+    ax.grid(axis="y", alpha=0.2)
+    ax.legend(frameon=False, ncol=3, loc="lower left", bbox_to_anchor=(0, 1))
+    render(chart)
+    outlook.markdown("**Annual forecasts**")
+    outlook.dataframe(pd.DataFrame({"Year": years.astype(str), "Forecast (ha)": future.round(2)}),
+                      hide_index=True)
+    if len(past):
+        with panel.expander("Historical predictions and errors"):
+            st.dataframe(pd.DataFrame({"Year": actual.index.astype(str), "Actual (ha)": actual,
+                                       "Predicted (ha)": past, "Absolute error (ha)": (actual - past).abs()}
+                                      ).round(2), hide_index=True)
+
+
+show_local_forecasts(forecasting, df)
+forecasting.divider()
+show_forecasts(forecasting, df)
